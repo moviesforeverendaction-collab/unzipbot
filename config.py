@@ -27,8 +27,11 @@ MAX_FILE_SIZE = _get_int("MAX_FILE_SIZE", 2000 * 1024 * 1024)
 MAX_ARCHIVE_SIZE = _get_int("MAX_ARCHIVE_SIZE", 5 * 1024 * 1024 * 1024)
 MAX_TOTAL_EXTRACTED = _get_int("MAX_TOTAL_EXTRACTED", 10 * 1024 * 1024 * 1024)
 
-# Abandoned sessions (and their temp files) are dropped after this long.
-SESSION_TTL = _get_int("SESSION_TTL", 3600)
+# How long a session and its temp files survive without being touched. A
+# finished batch no longer throws the archive away, so this is the only thing
+# that reclaims disk from a user who walked off — the session is held until
+# they tap Done, cancel, or send another archive.
+SESSION_TTL = _get_int("SESSION_TTL", 6 * 3600)
 
 # --- Transfer speed ------------------------------------------------------- #
 # Downloads and uploads run inside cbgram's Rust core (cbcrypto), which sizes
@@ -40,6 +43,42 @@ SESSION_TTL = _get_int("SESSION_TTL", 3600)
 # 12-connection budget at 4 connections per download), so 8 is plenty of
 # headroom without letting a queue of files fight over sockets.
 TRANSFER_CONCURRENCY = _get_int("TRANSFER_CONCURRENCY", 8)
+
+# --- Download speed ------------------------------------------------------- #
+# Read this before changing a number here.
+#
+# A real deployment log settles what the ceiling is. A bot token gets FLOOD_WAIT
+# on upload.getFile above roughly 20 requests/s, and 1 MiB is the largest chunk
+# Telegram accepts, so ~20 MiB/s is the hard limit for one bot — no tuning gets
+# past it. The engine's stock band starts at 24 req/s and refuses to fall below
+# a floor of 20, so on that link it flooded, waited, climbed straight back into
+# the same wall and flooded again: 7 floods and 10 wasted seconds on a single
+# 510 MiB download, finishing at 16.6 MiB/s.
+#
+# Raising the band does not help. It floods harder. These values pin the ceiling
+# at the rate the log shows the bot sustaining, so the pacer has nothing to
+# probe past: it runs at 18, creeps to 20 and stays there, and the floor gives
+# it somewhere to go if Telegram ever tightens the allowance. No floods at all,
+# and a 510 MiB file lands in ~26 s instead of ~31 s.
+os.environ.setdefault("CBGRAM_DL_TARGET_START", "18")   # MiB/s it begins at
+os.environ.setdefault("CBGRAM_DL_TARGET_MAX", "20")     # measured-safe ceiling, never probed past
+os.environ.setdefault("CBGRAM_DL_TARGET_FLOOR", "10")   # headroom to back off into
+os.environ.setdefault("CBGRAM_DL_GROWTH", "1.03")       # +3%/s, so a back-off sticks
+# Requests in flight per connection. Irrelevant at a 2 ms RTT (the pacer is the
+# limit there) but on a distant DC throughput is bounded by in-flight/RTT, so
+# three per socket lets the pacer reach its own rate at ~200 ms.
+os.environ.setdefault("CBGRAM_DL_WORKERS_BOT", "3")
+
+# Uploads are a different RPC with a different allowance. The engine starts at
+# 32 MiB/s — the rate it reports as sustainable for a bot — but then creeps
+# towards 60 and floods on the way. Cap it at the sustainable rate so an upload
+# never spends its time discovering the wall.
+os.environ.setdefault("CBGRAM_TARGET_MAX", "32")
+# The upload floor is the same trap as the download one: the engine's default
+# stops a FloodWait from pushing the rate below 20 MiB/s, so if the account is
+# throttled under that it can only flood, wait and try 20 again. Eight leaves
+# the pacer somewhere to retreat to, and it climbs back once the waits stop.
+os.environ.setdefault("CBGRAM_TARGET_FLOOR", "8")
 
 # Handler concurrency. The library defaults to min(32, cpu_count + 4); this is
 # higher so a burst of callbacks does not queue behind one slow handler.

@@ -9,7 +9,7 @@ from typing import Optional
 from cbgram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from utils.callback_data import make_callback
-from utils.helpers import format_size
+from utils.helpers import base_name, format_size
 
 # A keyboard is a list of rows; a row is a list of (label, callback_data).
 Row = list[tuple[str, str]]
@@ -54,27 +54,33 @@ def password_menu() -> Keyboard:
 
 
 def file_list_keyboard(
-    items: list[dict],
+    entries: list[tuple[int, dict]],
     page: int,
     page_size: int,
     selected: set[int],
+    has_parent: bool,
 ) -> Keyboard:
-    """Paginated file list. `selected` holds indices into `items`."""
-    total_pages = max(1, (len(items) + page_size - 1) // page_size)
+    """One folder of the archive. `entries` is (index, item) for that folder.
+
+    Indices point into the session's full item list, so a selection made in one
+    folder still counts after browsing into another.
+    """
+    total_pages = max(1, (len(entries) + page_size - 1) // page_size)
     page = max(0, min(page, total_pages - 1))
     start = page * page_size
 
     rows: Keyboard = []
-    for offset, item in enumerate(items[start:start + page_size]):
-        index = start + offset
+    if has_parent:
+        rows.append([("⬆️ Up one level", make_callback("up"))])
+
+    for index, item in entries[start:start + page_size]:
+        label = base_name(item["name"])
         if item["is_dir"]:
-            # Directories are created implicitly by their contents; nothing to
-            # toggle, so they render as inert labels.
-            rows.append([(f"📁 {item['name']}"[:64], NOOP)])
+            rows.append([(f"📁 {label}"[:64], make_callback("dir", str(index)))])
         else:
             mark = "☑️" if index in selected else "⬜"
-            label = f"{mark} {item['name']} ({format_size(item['size'])})"
-            rows.append([(label[:64], make_callback("sel", str(index)))])
+            rows.append([(f"{mark} {label} ({format_size(item['size'])})"[:64],
+                          make_callback("sel", str(index)))])
 
     nav: Row = []
     if page > 0:
@@ -85,12 +91,20 @@ def file_list_keyboard(
     rows.append(nav)
 
     rows.append([
-        ("☑️ Select All", make_callback("sel", "all")),
+        ("☑️ Select All here", make_callback("sel", "all")),
         ("⬜ Clear", make_callback("sel", "none")),
     ])
     rows.append([
-        ("📦 Extract All", make_callback("ext", "all")),
+        ("📦 Extract Everything", make_callback("ext", "all")),
         (f"✅ Extract Selected ({len(selected)})", make_callback("ext", "selected")),
     ])
-    rows.append([("❌ Cancel", make_callback("act", "cancel"))])
+    rows.append([("❌ Close archive", make_callback("act", "cancel"))])
     return rows
+
+
+def batch_done_menu() -> Keyboard:
+    """Shown after a batch, while the archive is still held on disk."""
+    return [
+        [("📁 Back to files", make_callback("list"))],
+        [("✅ Done", make_callback("act", "done"))],
+    ]

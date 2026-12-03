@@ -136,6 +136,16 @@ def cancelling() -> tuple[str, str]:
     )
 
 
+def released() -> tuple[str, str]:
+    """The archive is gone; the session was closed on purpose."""
+    return (
+        "<h4>✅ Done</h4><p>The archive has been deleted. Send another "
+        "whenever you like.</p>",
+        "✅ <b>Done</b>\n\nThe archive has been deleted. Send another whenever "
+        "you like.",
+    )
+
+
 BAR_WIDTH = 14
 
 
@@ -253,6 +263,7 @@ def volumes_waiting(base: str, have: set[int], missing: list[int]) -> tuple[str,
 def file_list(
     total_files: int,
     total_size: int,
+    path: str,
     page: int,
     total_pages: int,
     selected_count: int,
@@ -263,6 +274,7 @@ def file_list(
         if selected_count
         else "Nothing selected yet"
     )
+    here = f"/{escape(path)}" if path else "/"
     rich = (
         "<h4>📁 Archive contents</h4>"
         "<table bordered=''>"
@@ -272,16 +284,18 @@ def file_list(
         f"<td>{page}/{total_pages}</td></tr>"
         "</tbody>"
         "</table>"
+        f"<p>📂 <code>{here}</code></p>"
         f"<p><b>{selection}</b></p>"
-        "<blockquote>Tap a file to select or deselect it, then choose an "
-        "action below.</blockquote>"
+        "<blockquote>Tap a folder to open it, a file to select it. "
+        "<b>Extract Everything</b> ignores the folder you are in.</blockquote>"
     )
     plain = (
         "<b>📁 Archive contents</b>\n\n"
         f"{total_files} file(s) · {format_size(total_size)}\n"
-        f"Page {page}/{total_pages}\n"
+        f"📂 <code>{here}</code> · page {page}/{total_pages}\n"
         f"<b>{selection}</b>\n\n"
-        "Tap a file to select or deselect it, then choose an action."
+        "Tap a folder to open it, a file to select it. "
+        "<b>Extract Everything</b> ignores the folder you are in."
     )
     return rich, plain
 

@@ -7,8 +7,12 @@ Telegram bot to extract **zip, rar, 7z, tar, gz, bz2, xz** archives and send the
 - Accepts any archive document in private chat.
 - Asks what you want to do.
 - Asks if the archive is password protected.
-- Lists all files/folders with **pagination**.
-- Lets you extract **All**, **Selected**, or the **Whole archive**.
+- Lists the archive **folder by folder**, with an up-row and pagination inside
+  each one, and keeps your selection while you browse.
+- Lets you extract **the selection** or **the whole archive**.
+- **Holds the archive** after a batch so you can pick more files without
+  uploading it again; it is freed when you tap **Done**, Cancel, or send
+  another archive.
 - Validates extracted files (empty files and unreadable media are skipped, not fatal).
 - Splits files >2 GB with **ffmpeg** (media) or binary chunks (documents).
 - Downloads and uploads through **cbgram**'s Rust transfer core — 2 GB per file,
@@ -152,14 +156,35 @@ knobs that actually matter, all optional environment variables:
 |:---|:---:|:---|
 | `CBGRAM_RUST_CORE` | `1` | `0` forces the pure-Python transfer path (debugging). |
 | `CBGRAM_DL_PARALLEL` | `3` | Downloads running at once. Each uses 4 connections, so 3 stays inside the engine's 12-connection budget. |
-| `CBGRAM_DL_TARGET_MAX` | `36` | Download ceiling in MiB/s the pacer probes towards. |
-| `CBGRAM_UPLOAD_SUSTAIN_MIBS` | `32` | Rate a bot can hold without a FloodWait. |
+| `CBGRAM_DL_TARGET_START` | `18` | MiB/s a download begins at. |
+| `CBGRAM_DL_TARGET_MAX` | `20` | Download ceiling. **Pinned at the rate a bot token is measured to sustain** — see below. |
+| `CBGRAM_DL_TARGET_FLOOR` | `10` | How far a FloodWait may push the rate down. |
+| `CBGRAM_TARGET_MAX` | `32` | Upload ceiling, capped at the rate a bot can send continuously. |
+| `CBGRAM_TARGET_FLOOR` | `8` | How far an upload FloodWait may push the rate down. The engine's own default of 20 leaves a throttled account nowhere to retreat to. |
 | `CBGRAM_LOGS` | `flood` | `all` restores the library's normal logging. |
 | `UPLOAD_INTERVAL` | `0.1` | Floor on the gap between two files in a batch. Only bites for files small enough to upload faster than that. |
 | `UPLOAD_INTERVAL_MAX` | `2.0` | Ceiling that gap backs off to after repeated FloodWaits. |
+| `SESSION_TTL` | `21600` | Seconds an untouched archive is held before the sweeper deletes it. |
 
 `TRANSFER_CONCURRENCY` in `config.py` only bounds how many transfers may run
 concurrently — it no longer controls chunk parallelism.
+
+#### Why the download ceiling is 20 MiB/s
+
+A deployment log settles it: a bot token gets `FLOOD_WAIT` on `upload.getFile`
+above roughly **20 requests per second**, and 1 MiB is the largest chunk
+Telegram accepts. So ~20 MiB/s is the hard limit for one bot token, and no
+amount of tuning moves it.
+
+The engine's stock band starts at 24 req/s and refuses to drop below a floor of
+20, so it floods, waits, climbs straight back into the same wall and floods
+again. On one 510 MiB download that cost 7 floods, 10 seconds of waiting and a
+16.6 MiB/s average. Pinning the ceiling at 20 means the pacer has nothing to
+probe past: the same file finishes in ~26 s with no floods at all.
+
+Raising these numbers does not make downloads faster — it makes them flood.
+If you need more throughput than one bot token allows, the answer is a second
+bot or a user account, not a higher rate.
 
 The gap between files is **adaptive**: it starts at `UPLOAD_INTERVAL` and doubles
 on every FloodWait, then decays by 15% per successful send. A batch that never

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from config import SESSION_TTL
-from utils.helpers import cleanup_user
+from utils.helpers import cleanup_user, parent_dir
 
 
 @dataclass
@@ -23,6 +23,8 @@ class Session:
     state: str = "WAIT_ACTION"
     password: Optional[str] = None
     items: list[dict] = field(default_factory=list)
+    # Folder the user is browsing inside the archive; "" is the archive root.
+    cwd: str = ""
     page: int = 0
     selected: set[int] = field(default_factory=set)
     busy: bool = False
@@ -47,6 +49,21 @@ class Session:
     @property
     def files(self) -> list[dict]:
         return [item for item in self.items if not item["is_dir"]]
+
+    def entries(self) -> list[tuple[int, dict]]:
+        """The entries directly inside `cwd`, folders first, then files.
+
+        Returns (index, item) pairs so the keyboard can address a selection by
+        position in `items` — selection therefore survives moving between
+        folders instead of being reset by the view.
+        """
+        pairs = [
+            (index, item)
+            for index, item in enumerate(self.items)
+            if parent_dir(item["name"]) == self.cwd
+        ]
+        pairs.sort(key=lambda pair: (not pair[1]["is_dir"], pair[1]["name"].lower()))
+        return pairs
 
 
 _sessions: dict[int, Session] = {}

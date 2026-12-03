@@ -44,8 +44,10 @@ from core.volumes import assemble, detect_volume, missing_volumes
 from utils import views
 from utils.callback_data import make_callback, parse_callback
 from utils.helpers import (
+    base_name,
     cleanup_user,
     format_size,
+    parent_dir,
     sanitize_filename,
     user_archive_dir,
     user_extracted_dir,
@@ -53,6 +55,7 @@ from utils.helpers import (
 from utils.keyboards import (
     Keyboard,
     action_menu,
+    batch_done_menu,
     file_list_keyboard,
     password_menu,
     to_bot_api,
@@ -418,6 +421,8 @@ async def _on_volume(
         session.volumes = {1: session.archive_path}
         # Any listing made from that first volume alone is no longer the archive.
         session.items = []
+        session.cwd = ""
+        session.page = 0
         session.selected.clear()
     else:
         cleanup_user(user_id)
@@ -564,6 +569,9 @@ async def on_callback(client: Client, callback: CallbackQuery) -> None:
         "sel": _on_select,
         "ext": _on_extract,
         "vol": _on_volumes_done,
+        "dir": _on_dir,
+        "up": _on_up,
+        "list": _on_list,
     }
     handler = handlers.get(action)
     if handler is None:
@@ -575,6 +583,15 @@ async def on_callback(client: Client, callback: CallbackQuery) -> None:
 async def _on_action(client: Client, callback: CallbackQuery, session: Session, value: str) -> None:
     if value == "cancel":
         await _cancel(client, session, callback)
+        return
+
+    if value == "done":
+        # The explicit "I'm finished" — the only thing besides Cancel that frees
+        # the held archive.
+        await callback.answer("Closed")
+        await _set_status(client, session, views.released())
+        forget_pacing(session.user_id)
+        sessions.end(session.user_id)
         return
 
     if value != "extract":
@@ -621,8 +638,13 @@ async def _on_page(client: Client, callback: CallbackQuery, session: Session, va
 
 async def _on_select(client: Client, callback: CallbackQuery, session: Session, value: str) -> None:
     if value == "all":
-        session.selected = {i for i, item in enumerate(session.items) if not item["is_dir"]}
-        toast = f"Selected {len(session.selected)} file(s)"
+        # Only this folder — that is what "here" means, and it keeps the button
+        # from quietly queueing 40,000 files in a big archive. Anything already
+        # ticked in other folders stays ticked.
+        session.selected |= {
+            index for index, item in session.entries() if not item["is_dir"]
+        }
+        toast = f"{len(session.selected)} file(s) selected"
     elif value == "none":
         session.selected.clear()
         toast = "Selection cleared"
@@ -637,14 +659,46 @@ async def _on_select(client: Client, callback: CallbackQuery, session: Session, 
             return
         if index in session.selected:
             session.selected.discard(index)
-            toast = f"Removed {session.items[index]['name']}"
+            toast = f"Removed {base_name(session.items[index]['name'])}"
         else:
             session.selected.add(index)
-            toast = f"Added {session.items[index]['name']}"
+            toast = f"Added {base_name(session.items[index]['name'])}"
 
     # Redraw before answering so the checkbox visibly moves.
     await _show_file_list(client, session)
     await callback.answer(toast[:200])
+
+
+async def _on_dir(client: Client, callback: CallbackQuery, session: Session, value: str) -> None:
+    try:
+        index = int(value)
+    except ValueError:
+        await callback.answer("Bad folder", show_alert=True)
+        return
+    if not 0 <= index < len(session.items) or not session.items[index]["is_dir"]:
+        await callback.answer("That folder is no longer in the list.", show_alert=True)
+        return
+    session.cwd = session.items[index]["name"]
+    session.page = 0
+    await callback.answer()
+    await _show_file_list(client, session)
+
+
+async def _on_up(client: Client, callback: CallbackQuery, session: Session, value: str) -> None:
+    if not session.cwd:
+        await callback.answer("Already at the top.", show_alert=True)
+        return
+    session.cwd = parent_dir(session.cwd)
+    session.page = 0
+    await callback.answer()
+    await _show_file_list(client, session)
+
+
+async def _on_list(client: Client, callback: CallbackQuery, session: Session, value: str) -> None:
+    """Return to the listing after a batch, with the archive still held."""
+    session.state = "LISTING"
+    await callback.answer()
+    await _show_file_list(client, session)
 
 
 # --------------------------------------------------------------------------- #
@@ -695,6 +749,7 @@ async def _open_archive(client: Client, session: Session) -> None:
             return
 
         session.items = items
+        session.cwd = ""
         session.page = 0
         session.selected.clear()
         session.state = "LISTING"
@@ -705,8 +760,9 @@ async def _open_archive(client: Client, session: Session) -> None:
 
 
 async def _show_file_list(client: Client, session: Session) -> None:
+    entries = session.entries()
     files = session.files
-    total_pages = max(1, (len(session.items) + PAGE_SIZE - 1) // PAGE_SIZE)
+    total_pages = max(1, (len(entries) + PAGE_SIZE - 1) // PAGE_SIZE)
     session.page = max(0, min(session.page, total_pages - 1))
     selected_size = sum(
         session.items[i]["size"] for i in session.selected if i < len(session.items)
@@ -717,12 +773,15 @@ async def _show_file_list(client: Client, session: Session) -> None:
         views.file_list(
             total_files=len(files),
             total_size=sum(f["size"] for f in files),
+            path=session.cwd,
             page=session.page + 1,
             total_pages=total_pages,
             selected_count=len(session.selected),
             selected_size=selected_size,
         ),
-        keyboard=file_list_keyboard(session.items, session.page, PAGE_SIZE, session.selected),
+        keyboard=file_list_keyboard(
+            entries, session.page, PAGE_SIZE, session.selected, bool(session.cwd)
+        ),
     )
 
 
@@ -883,9 +942,19 @@ async def _extract_and_send(
         )
         return
 
-    await _set_status(client, session, views.summary(sent, total_files, skipped_all, failures))
-    forget_pacing(session.user_id)
-    sessions.end(session.user_id)
+    await _set_status(
+        client, session,
+        views.summary(sent, total_files, skipped_all, failures),
+        keyboard=batch_done_menu(),
+    )
+    # The archive is held rather than deleted: the user can pick another set of
+    # files without uploading it again. Only Done, Cancel or a new archive
+    # frees the disk (and the idle sweep, eventually).
+    session.state = "LISTING"
+    session.selected.clear()
+    # Deliberately no forget_pacing() here: the chat may still be under a
+    # FloodWait cooldown from this batch, and clearing it would let the next
+    # one walk straight back into the flood.
 
 
 def _collect_files(out_dir: Path) -> tuple[list[Path], list[str], int]:

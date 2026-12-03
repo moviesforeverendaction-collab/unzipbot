@@ -30,6 +30,17 @@ def sanitize_filename(name: str, fallback: str = "archive") -> str:
     return name[:200] or fallback
 
 
+def parent_dir(name: str) -> str:
+    """Folder holding an archive entry. Entry names use forward slashes, and the
+    root folder is the empty string."""
+    return name.rsplit("/", 1)[0] if "/" in name else ""
+
+
+def base_name(name: str) -> str:
+    """Last path segment of an archive entry — what a button should show."""
+    return name.rsplit("/", 1)[-1]
+
+
 def format_size(size: float) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if size < 1024:
