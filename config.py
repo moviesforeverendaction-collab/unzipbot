@@ -47,38 +47,38 @@ TRANSFER_CONCURRENCY = _get_int("TRANSFER_CONCURRENCY", 8)
 # --- Download speed ------------------------------------------------------- #
 # Read this before changing a number here.
 #
-# A real deployment log settles what the ceiling is. A bot token gets FLOOD_WAIT
-# on upload.getFile above roughly 20 requests/s, and 1 MiB is the largest chunk
-# Telegram accepts, so ~20 MiB/s is the hard limit for one bot — no tuning gets
-# past it. The engine's stock band starts at 24 req/s and refuses to fall below
-# a floor of 20, so on that link it flooded, waited, climbed straight back into
-# the same wall and flooded again: 7 floods and 10 wasted seconds on a single
-# 510 MiB download, finishing at 16.6 MiB/s.
+# Two deployment logs settle what the ceiling is. A bot token gets FLOOD_WAIT on
+# upload.getFile at about 20 requests/s, and 1 MiB is the largest chunk Telegram
+# accepts, so ~20 MiB/s is the hard limit for one bot — no tuning gets past it.
+# The engine's stock band starts at 24 req/s and refuses to fall below a floor of
+# 20, so it flooded, waited, climbed back into the same wall and flooded again:
+# 7 floods, 10 wasted seconds, 16.6 MiB/s.
 #
-# Raising the band does not help. It floods harder. These values pin the ceiling
-# at the rate the log shows the bot sustaining, so the pacer has nothing to
-# probe past: it runs at 18, creeps to 20 and stays there, and the floor gives
-# it somewhere to go if Telegram ever tightens the allowance. No floods at all,
-# and a 510 MiB file lands in ~26 s instead of ~31 s.
+# With the band pinned below the wall (18->20) that became 1 flood and 18.2 MiB/s,
+# and the log showed where the last one came from: `pace_end 19 req/s`, so 19 is
+# sustainable and 20 is the wall. The ceiling now stops at 19.
 os.environ.setdefault("CBGRAM_DL_TARGET_START", "18")   # MiB/s it begins at
-os.environ.setdefault("CBGRAM_DL_TARGET_MAX", "20")     # measured-safe ceiling, never probed past
+os.environ.setdefault("CBGRAM_DL_TARGET_MAX", "19")     # proven-sustainable; 20 floods
 os.environ.setdefault("CBGRAM_DL_TARGET_FLOOR", "10")   # headroom to back off into
 os.environ.setdefault("CBGRAM_DL_GROWTH", "1.03")       # +3%/s, so a back-off sticks
-# Requests in flight per connection. Irrelevant at a 2 ms RTT (the pacer is the
-# limit there) but on a distant DC throughput is bounded by in-flight/RTT, so
-# three per socket lets the pacer reach its own rate at ~200 ms.
-os.environ.setdefault("CBGRAM_DL_WORKERS_BOT", "3")
+# Deliberately no CBGRAM_DL_WORKERS_BOT override. That same log ran "4 conn x 3
+# in flight" on a 3 ms link and got a "connection reset by peer" at 196 MiB:
+# twelve requests outstanding bought nothing the pacer was not already limiting,
+# it only made the client look more aggressive. The engine default of one request
+# per connection is correct here. Raise it only for a DC that is genuinely far
+# away, where throughput is bounded by in-flight/RTT rather than by the pacer.
 
-# Uploads are a different RPC with a different allowance. The engine starts at
-# 32 MiB/s — the rate it reports as sustainable for a bot — but then creeps
-# towards 60 and floods on the way. Cap it at the sustainable rate so an upload
-# never spends its time discovering the wall.
-os.environ.setdefault("CBGRAM_TARGET_MAX", "32")
-# The upload floor is the same trap as the download one: the engine's default
-# stops a FloodWait from pushing the rate below 20 MiB/s, so if the account is
-# throttled under that it can only flood, wait and try 20 again. Eight leaves
-# the pacer somewhere to retreat to, and it climbs back once the waits stop.
-os.environ.setdefault("CBGRAM_TARGET_FLOOR", "8")
+# Uploads are a different RPC but the same account allowance. The engine starts
+# at 32 MiB/s and floods immediately — that is 64 half-megabyte parts per second,
+# three times the request rate the download side proves this token survives. Parts
+# are 512 KiB, so the same ~20 requests/s is ~10 MiB/s: that is where an upload
+# starts now, with a ceiling just above it and a floor it can actually reach.
+os.environ.setdefault("CBGRAM_UPLOAD_START_MIBS", "10")
+os.environ.setdefault("CBGRAM_TARGET_MAX", "12")
+os.environ.setdefault("CBGRAM_TARGET_FLOOR", "4")
+# The burst bank is what makes the first second flood: 40 MiB of credit is 80
+# parts sent before the pacer is consulted at all. Zero means purely paced.
+os.environ.setdefault("CBGRAM_UPLOAD_BURST_MIB", "0")
 
 # Handler concurrency. The library defaults to min(32, cpu_count + 4); this is
 # higher so a burst of callbacks does not queue behind one slow handler.
