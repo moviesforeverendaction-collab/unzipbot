@@ -1,0 +1,24 @@
+# Render Blueprint — https://render.com/docs/blueprint-spec
+#
+# A worker service is the right shape for this bot: it only talks to Telegram,
+# opens no port and needs no health check. Create the service from this file
+# ("New > Blueprint"), then fill in the secrets marked sync: false.
+services:
+  - type: worker
+    name: unzipbot
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      # Optional: without it the bot runs fine and simply does not log uploads.
+      - key: MONGO_URI
+        sync: false
+      - key: DB_NAME
+        value: unzip_bot

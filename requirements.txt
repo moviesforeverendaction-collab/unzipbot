@@ -1,0 +1,32 @@
+# Telegram MTProto client.
+#
+# cbgram is a Pyrogram fork whose file engine — both download_media and
+# save_file — is compiled Rust (cbcrypto). Chunk sizing, connection pooling,
+# pacing and FloodWait recovery happen inside that engine, so the old
+# per-chunk Python loop (and TgCrypto, which it needed) is gone.
+#
+# It installs under the `pyrogram` import name and re-exports it as `cbgram`,
+# so `from cbgram import ...` and `from pyrogram import ...` resolve to the
+# same module. Vanilla `pyrogram` and `kurigram` MUST NOT be installed
+# alongside it — whichever wins the import silently replaces the other's API.
+# If imports misbehave, run:
+#     pip uninstall -y pyrogram kurigram cbgram && pip install -r requirements.txt
+cbgram @ git+https://github.com/abhiadi23/cbgram.git@main
+
+# Faster event loop on Linux (what Railway/Heroku run). Not available on
+# Windows, hence the marker — local dev there just uses the standard loop.
+uvloop>=0.21; platform_system != "Windows"
+
+# Archive backends. zip/tar/gz/bz2/xz come from the standard library.
+# RAR additionally needs an external tool (`unrar`, or `7z` from p7zip).
+rarfile>=4.2
+py7zr>=0.22.0
+
+# Optional upload logging (pulls in pymongo).
+motor>=3.7.0
+
+python-dotenv>=1.0.0
+
+# HTTP client for the Bot API rich-message calls in core/rich.py. Uploads do
+# not go through it — those use cbgram over MTProto.
+aiohttp>=3.9.0

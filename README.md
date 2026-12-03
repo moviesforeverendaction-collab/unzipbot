@@ -1,1 +1,169 @@
-# unzipbot
+# UnzipBot
+
+Telegram bot to extract **zip, rar, 7z, tar, gz, bz2, xz** archives and send the files back.
+
+## Features
+
+- Accepts any archive document in private chat.
+- Asks what you want to do.
+- Asks if the archive is password protected.
+- Lists all files/folders with **pagination**.
+- Lets you extract **All**, **Selected**, or the **Whole archive**.
+- Validates extracted files (empty files and unreadable media are skipped, not fatal).
+- Splits files >2 GB with **ffmpeg** (media) or binary chunks (documents).
+- Downloads and uploads through **cbgram**'s Rust transfer core — 2 GB per file,
+  paced and FloodWait-aware inside the engine.
+- Logs uploads to **MongoDB** (optional; the bot runs without it).
+
+## Setup
+
+1. Copy `.env.example` to `.env` and fill in your credentials.
+2. Install dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
+3. Install `ffmpeg` and `ffprobe` — required, they probe and split media.
+4. For RAR support install `unrar` (or `7z` from `p7zip`); zip, 7z, tar, gz,
+   bz2 and xz need nothing extra.
+5. MongoDB is **optional**. Without `MONGO_URI` the bot runs normally and skips
+   upload logging.
+6. Run the bot:
+   ```bash
+   python main.py
+   ```
+
+## .env
+
+```env
+BOT_TOKEN=your_bot_token
+API_ID=your_api_id
+API_HASH=your_api_hash
+MONGO_URI=mongodb://localhost:27017
+DB_NAME=unzip_bot
+```
+
+## Deploying
+
+The bot is a **worker**: it long-polls Telegram and opens no port. There is no
+web endpoint and no health check to configure on any platform — every deploy
+below just runs `python main.py` and keeps it alive.
+
+All three hosted platforms build the same `Dockerfile`, which already carries
+`ffmpeg`, `unrar` and `p7zip`.
+
+### Railway
+
+1. Push this repo to GitHub.
+2. New project → **Deploy from GitHub repo**. Railway reads `railway.json` and
+   builds the `Dockerfile`.
+3. Add the variables from `.env` under **Variables**. Skip `PORT` — nothing
+   listens on it.
+4. `MONGO_URI` can point at the Railway MongoDB plugin or MongoDB Atlas.
+
+### Render
+
+1. Push this repo to GitHub.
+2. **New → Blueprint**, pick the repo. Render reads `render.yaml` and creates a
+   **worker** service — no port, no health check.
+3. Fill in the secrets it marks as required (`BOT_TOKEN`, `API_ID`, `API_HASH`,
+   and `MONGO_URI` if you want logging).
+
+### VPS (Docker)
+
+```bash
+git clone <your-repo> unzipbot && cd unzipbot
+cp .env.example .env && nano .env          # fill in the credentials
+docker build -t unzipbot .
+docker run -d --name unzipbot --restart unless-stopped --env-file .env unzipbot
+docker logs -f unzipbot
+```
+
+`--restart unless-stopped` is what keeps it running across reboots; nothing else
+supervises it.
+
+### VPS (systemd, no Docker)
+
+```bash
+sudo apt install python3.11 python3.11-venv ffmpeg unrar p7zip-full
+git clone <your-repo> /opt/unzipbot && cd /opt/unzipbot
+python3.11 -m venv .venv && .venv/bin/pip install -r requirements.txt
+cp .env.example .env && nano .env
+```
+
+`/etc/systemd/system/unzipbot.service`:
+
+```ini
+[Unit]
+Description=UnzipBot
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/unzipbot
+ExecStart=/opt/unzipbot/.venv/bin/python main.py
+Restart=always
+RestartSec=10
+User=unzipbot
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl enable --now unzipbot
+journalctl -u unzipbot -f
+```
+
+### Heroku
+
+[![Deploy](https://www.herokucdn.com/deploy/button.svg)](https://heroku.com/deploy?template=https://github.com/yourusername/unzip-bot)
+
+> Replace the template URL with your own repo after pushing.
+
+Manual deploy:
+
+```bash
+heroku create your-app-name
+heroku stack:set container -a your-app-name
+heroku config:set BOT_TOKEN=... API_ID=... API_HASH=... MONGO_URI=... DB_NAME=unzip_bot
+git push heroku main
+heroku ps:scale worker=1 -a your-app-name
+```
+
+The container stack is required because of `ffmpeg`, `unrar` and `p7zip`. The
+bot runs as a **worker** dyno, so it needs no web dyno and no port. Free dynos
+sleep; use at least a Basic worker for 24/7 operation.
+
+## Notes
+
+- **cbgram** (a Pyrogram fork with a Rust file engine) handles both the bot API
+  and every byte that moves. It installs under the `pyrogram` import name, so
+  `from cbgram import ...` and `from pyrogram import ...` are the same module —
+  do not install `kurigram` or vanilla `pyrogram` next to it.
+- Bot token is used for all operations — no separate user session needed.
+- MTProto mode supports up to 2 GB per file. Anything larger is split by
+  `core/splitter.py` before it reaches the client.
+
+### Transfer tuning
+
+The engine picks its own chunk size, connection pool and rate; these are the
+knobs that actually matter, all optional environment variables:
+
+| Variable | Default | Effect |
+|:---|:---:|:---|
+| `CBGRAM_RUST_CORE` | `1` | `0` forces the pure-Python transfer path (debugging). |
+| `CBGRAM_DL_PARALLEL` | `3` | Downloads running at once. Each uses 4 connections, so 3 stays inside the engine's 12-connection budget. |
+| `CBGRAM_DL_TARGET_MAX` | `36` | Download ceiling in MiB/s the pacer probes towards. |
+| `CBGRAM_UPLOAD_SUSTAIN_MIBS` | `32` | Rate a bot can hold without a FloodWait. |
+| `CBGRAM_LOGS` | `flood` | `all` restores the library's normal logging. |
+| `UPLOAD_INTERVAL` | `0.1` | Floor on the gap between two files in a batch. Only bites for files small enough to upload faster than that. |
+| `UPLOAD_INTERVAL_MAX` | `2.0` | Ceiling that gap backs off to after repeated FloodWaits. |
+
+`TRANSFER_CONCURRENCY` in `config.py` only bounds how many transfers may run
+concurrently — it no longer controls chunk parallelism.
+
+The gap between files is **adaptive**: it starts at `UPLOAD_INTERVAL` and doubles
+on every FloodWait, then decays by 15% per successful send. A batch that never
+floods is sent with no artificial delay at all; one that does flood spaces
+itself out instead of flooding again on the next file. Raising `UPLOAD_INTERVAL`
+is the wrong lever for a slow batch — it slows everything down instead of just
+the part Telegram objected to.
