@@ -121,6 +121,27 @@ def _entry(raw: str, size: int, is_dir: bool) -> dict[str, Any]:
     return {"name": name.rstrip("/") or name, "raw": raw, "size": size, "is_dir": is_dir}
 
 
+def _ensure_dirs(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Add synthetic directory entries that the archive implies but omits.
+
+    Many zip/rar writers only store files (`docs/a.txt`) without an explicit
+    directory entry for every intermediate folder (`docs/`). Without those the
+    folder navigation in the UI has nowhere to click and files inside them are
+    invisible. This walks every name, creates entries for every intermediate
+    directory that doesn't already exist, and de-duplicates.
+    """
+    seen: set[str] = {item["name"] for item in items if item["is_dir"]}
+    added: list[dict[str, Any]] = []
+    for item in items:
+        parts = item["name"].split("/")
+        for depth in range(1, len(parts)):
+            folder = "/".join(parts[:depth])
+            if folder not in seen:
+                seen.add(folder)
+                added.append({"name": folder, "raw": folder + "/", "size": 0, "is_dir": True})
+    return added + items
+
+
 def _solo_payload_name(path: Path) -> str:
     """`archive.txt.gz` holds a single member named `archive.txt`."""
     stem = path.name
@@ -243,42 +264,45 @@ def _is_tar(path: Path) -> bool:
 
 
 def list_entries(path: Path, archive_type: str, password: Optional[str] = None) -> list[dict[str, Any]]:
-    """Enumerate archive contents. Raises ArchiveError on failure."""
+    """Enumerate archive contents. Raises ArchiveError on failure.
+
+    Every path is guaranteed to have directory entries for every intermediate
+    folder, even when the archive itself omits them — which many zip/rar
+    writers do. This is what lets the folder navigation show and open them.
+    """
     try:
         if archive_type == "zip":
             with zipfile.ZipFile(path) as zf:
                 if password:
                     zf.setpassword(password.encode())
-                return [_entry(i.filename, i.file_size, i.is_dir()) for i in zf.infolist()]
+                return _ensure_dirs([_entry(i.filename, i.file_size, i.is_dir()) for i in zf.infolist()])
 
         if archive_type == "rar":
             _rar_ready()
             with rarfile.RarFile(path) as rf:
                 if password:
                     rf.setpassword(password)
-                return [_entry(i.filename, i.file_size, i.is_dir()) for i in rf.infolist()]
+                return _ensure_dirs([_entry(i.filename, i.file_size, i.is_dir()) for i in rf.infolist()])
 
         if archive_type == "7z":
             if not py7zr:
                 raise ArchiveError("7z support is unavailable: the py7zr package is not installed.")
             with py7zr.SevenZipFile(path, mode="r", password=password) as sz:
-                return [
+                return _ensure_dirs([
                     _entry(i.filename, i.uncompressed or 0, i.is_directory)
                     for i in sz.list()
-                ]
+                ])
 
         if archive_type in SOLO_COMPRESSED_TYPES and not _is_tar(path):
-            # A single compressed stream has no index; the uncompressed size is
-            # only knowable by decompressing, so report 0 and let extraction tell.
             return [_entry(_solo_payload_name(path), 0, False)]
 
         if archive_type in TAR_TYPES or archive_type in SOLO_COMPRESSED_TYPES:
             with tarfile.open(path, "r:*") as tf:
-                return [
+                return _ensure_dirs([
                     _entry(m.name, m.size, m.isdir())
                     for m in tf.getmembers()
                     if m.isfile() or m.isdir()
-                ]
+                ])
 
         raise ArchiveError(f"Unsupported archive type: {archive_type}")
 

@@ -156,9 +156,10 @@ knobs that actually matter, all optional environment variables:
 |:---|:---:|:---|
 | `CBGRAM_RUST_CORE` | `1` | `0` forces the pure-Python transfer path (debugging). |
 | `CBGRAM_DL_PARALLEL` | `3` | Downloads running at once. Each uses 4 connections, so 3 stays inside the engine's 12-connection budget. |
-| `CBGRAM_DL_TARGET_START` | `18` | MiB/s a download begins at. |
-| `CBGRAM_DL_TARGET_MAX` | `19` | Download ceiling. **Pinned at the rate a bot token is measured to sustain** — see below. |
+| `CBGRAM_DL_TARGET_START` | `16` | MiB/s a download begins at. Burst is `max(BURST_BOT, round(rate*0.15))`, so starting at 16 gives burst=2 — the minimum the engine allows. |
+| `CBGRAM_DL_TARGET_MAX` | `19` | Download ceiling. **20 floods; `pace_end 19` is the measurement.** |
 | `CBGRAM_DL_TARGET_FLOOR` | `10` | How far a FloodWait may push the rate down. |
+| `CBGRAM_DL_SUSTAIN_MIBS` | `16` | The "known-good" rate the pacer may jump back to after a flood. The engine's default of 24 is above the ceiling. |
 | `CBGRAM_UPLOAD_START_MIBS` | `10` | MiB/s an upload begins at (512 KiB parts, so ~20 requests/s). |
 | `CBGRAM_TARGET_MAX` | `12` | Upload ceiling. |
 | `CBGRAM_TARGET_FLOOR` | `4` | How far an upload FloodWait may push the rate down. The engine's own default of 20 leaves a throttled account nowhere to retreat to. |
@@ -186,8 +187,9 @@ bank. The results, in order:
 | Setting | Floods per 510 MiB | Result |
 |:---|:---:|:---|
 | stock engine | 7 (+10 s waiting) | 16.6 MiB/s |
-| band pinned under the wall | 1 | 18.2 MiB/s |
-| ceiling at 19, uploads at 20 req/s, no burst | expected 0 | — |
+| band 18→20, 3 in-flight | 1 flood + conn reset | 18.2 MiB/s |
+| band 18→19, 1 in-flight | 1 flood (burst=3) | — |
+| band 16→19, burst=2, sustain=16 | expected 0 | — |
 
 Raising these numbers does not make transfers faster — it makes them flood. If
 you need more throughput than one bot token allows, the answer is a second bot

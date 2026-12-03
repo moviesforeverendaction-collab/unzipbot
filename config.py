@@ -45,28 +45,26 @@ SESSION_TTL = _get_int("SESSION_TTL", 6 * 3600)
 TRANSFER_CONCURRENCY = _get_int("TRANSFER_CONCURRENCY", 8)
 
 # --- Download speed ------------------------------------------------------- #
-# Read this before changing a number here.
+# Three deployment logs on the same bot narrowed the ceiling:
+#   Log 1 — stock (24->36): 7 floods, pace_end 20, 16.6 MiB/s
+#   Log 2 — 18->20, workers=3: 1 flood + conn reset, pace_end 19, 18.2 MiB/s
+#   Log 3 — 18->19, workers=1: 6 floods (burst=3 fires before pacing; sustain=24
+#            above ceiling lets the pacer jump back after each flood)
 #
-# Two deployment logs settle what the ceiling is. A bot token gets FLOOD_WAIT on
-# upload.getFile at about 20 requests/s, and 1 MiB is the largest chunk Telegram
-# accepts, so ~20 MiB/s is the hard limit for one bot — no tuning gets past it.
-# The engine's stock band starts at 24 req/s and refuses to fall below a floor of
-# 20, so it flooded, waited, climbed back into the same wall and flooded again:
-# 7 floods, 10 wasted seconds, 16.6 MiB/s.
+# The engine's rate chain: _band(DL_TARGET_START) -> start -> DL_RATE_BOT (default
+# round(start)) -> rate. burst = max(DL_BURST_BOT, round(rate * 0.15)). sustain is
+# CBGRAM_DL_SUSTAIN_MIBS. All of these must sit below the ~20 req/s wall.
 #
-# With the band pinned below the wall (18->20) that became 1 flood and 18.2 MiB/s,
-# and the log showed where the last one came from: `pace_end 19 req/s`, so 19 is
-# sustainable and 20 is the wall. The ceiling now stops at 19.
-os.environ.setdefault("CBGRAM_DL_TARGET_START", "18")   # MiB/s it begins at
-os.environ.setdefault("CBGRAM_DL_TARGET_MAX", "19")     # proven-sustainable; 20 floods
-os.environ.setdefault("CBGRAM_DL_TARGET_FLOOR", "10")   # headroom to back off into
-os.environ.setdefault("CBGRAM_DL_GROWTH", "1.03")       # +3%/s, so a back-off sticks
-# Deliberately no CBGRAM_DL_WORKERS_BOT override. That same log ran "4 conn x 3
-# in flight" on a 3 ms link and got a "connection reset by peer" at 196 MiB:
-# twelve requests outstanding bought nothing the pacer was not already limiting,
-# it only made the client look more aggressive. The engine default of one request
-# per connection is correct here. Raise it only for a DC that is genuinely far
-# away, where throughput is bounded by in-flight/RTT rather than by the pacer.
+# Setting DL_RATE_BOT directly is the only way to guarantee the burst: at rate=13,
+# round(13*0.15) = round(1.95) = 2 — the engine minimum. The pacer still creeps to
+# DL_TARGET_MAX=19 within a few seconds, so steady-state speed is unchanged.
+os.environ.setdefault("CBGRAM_DL_TARGET_START", "18")    # _band start (overridden below)
+os.environ.setdefault("CBGRAM_DL_TARGET_MAX", "19")      # ceiling; 20 floods
+os.environ.setdefault("CBGRAM_DL_TARGET_FLOOR", "10")    # back-off headroom
+os.environ.setdefault("CBGRAM_DL_GROWTH", "1.03")        # +3%/s ramp
+os.environ.setdefault("CBGRAM_DL_RATE_BOT", "13")        # initial rate -> burst=2
+os.environ.setdefault("CBGRAM_DL_BURST_BOT", "1")        # min the engine will accept
+os.environ.setdefault("CBGRAM_DL_SUSTAIN_MIBS", "16")    # was 24 — above the ceiling
 
 # Uploads are a different RPC but the same account allowance. The engine starts
 # at 32 MiB/s and floods immediately — that is 64 half-megabyte parts per second,
