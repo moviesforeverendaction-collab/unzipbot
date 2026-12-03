@@ -60,7 +60,10 @@ TRANSFER_CONCURRENCY = _get_int("TRANSFER_CONCURRENCY", 8)
 # DL_TARGET_MAX=19 within a few seconds, so steady-state speed is unchanged.
 os.environ.setdefault("CBGRAM_DL_TARGET_START", "18")    # _band start (overridden below)
 os.environ.setdefault("CBGRAM_DL_TARGET_MAX", "19")      # ceiling; 20 floods
-os.environ.setdefault("CBGRAM_DL_TARGET_FLOOR", "10")    # back-off headroom
+# The floor and ceiling are expressed in MiB/s and scaled to req/s by the chunk
+# size. Small files use 256 KiB chunks (4× scale), so floor 10 becomes 40 req/s
+# — above the wall. 4 MiB/s × 4 = 16 req/s, still safe at every chunk size.
+os.environ.setdefault("CBGRAM_DL_TARGET_FLOOR", "4")
 os.environ.setdefault("CBGRAM_DL_GROWTH", "1.03")        # +3%/s ramp
 os.environ.setdefault("CBGRAM_DL_RATE_BOT", "13")        # initial rate -> burst=2
 os.environ.setdefault("CBGRAM_DL_BURST_BOT", "1")        # min the engine will accept
