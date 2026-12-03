@@ -226,16 +226,34 @@ async def _fail(client: Client, session: Session, title: str, detail: str = "") 
 async def _cancel(
     client: Client, session: Session, callback: Optional[CallbackQuery] = None
 ) -> None:
-    """Kill the session unconditionally. If a batch is running the flag tells
-    the loop to stop at the next file; either way the user sees "Cancelled" now
-    and doesn't have to wait or press again."""
-    session.cancelled = True
+    """Stop the session — or, mid-batch, ask the upload loop to stop.
+
+    Ending a busy session outright used to delete the extracted files out from
+    under the running batch, which then died on the next file with a
+    FileNotFoundError while the user had already been told it was cancelled.
+    """
+    if session.busy:
+        if session.state in ("EXTRACTING", "UPLOADING"):
+            session.cancelled = True
+            if callback:
+                await callback.answer("Stopping after the current file…")
+            else:
+                await _set_status(client, session, views.cancelling())
+        else:
+            # A download or a probe cannot be interrupted safely, and setting
+            # the flag here would cancel a batch the user has not started yet.
+            note = "Still working on the last step — try again in a moment."
+            if callback:
+                await callback.answer(note, show_alert=True)
+            else:
+                await client.send_message(session.user_id, note)
+        return
+
     if callback:
         await callback.answer("Cancelled")
     await _set_status(client, session, views.cancelled())
-    if not session.busy:
-        forget_pacing(session.user_id)
-        sessions.end(session.user_id)
+    forget_pacing(session.user_id)
+    sessions.end(session.user_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -333,16 +351,10 @@ async def _download(
         )
     except Exception as exc:  # noqa: BLE001 - network errors are expected here
         logger.warning("Download failed for %s: %s", session.user_id, exc)
-        if not session.cancelled:
-            await _fail(client, session, "Download failed", str(exc))
+        await _fail(client, session, "Download failed", str(exc))
         return None
     finally:
         session.busy = False
-
-    if session.cancelled:
-        forget_pacing(session.user_id)
-        sessions.end(session.user_id)
-        return None
 
     if not result:
         await _fail(client, session, "Download failed", "Telegram returned no file.")
@@ -496,16 +508,10 @@ async def _on_volumes_done(
             session.archive_path = session.volumes[min(session.volumes)]
         session.volumes.clear()
     except OSError as exc:
-        if not session.cancelled:
-            await _fail(client, session, "Could not join the parts", str(exc))
+        await _fail(client, session, "Could not join the parts", str(exc))
         return
     finally:
         session.busy = False
-
-    if session.cancelled:
-        forget_pacing(session.user_id)
-        sessions.end(session.user_id)
-        return
 
     await _offer_actions(client, session, session.archive_path.name, joined)
 
@@ -750,11 +756,6 @@ async def _open_archive(client: Client, session: Session) -> None:
     finally:
         session.busy = False
 
-    if session.cancelled:
-        forget_pacing(session.user_id)
-        sessions.end(session.user_id)
-        return
-
     await _show_file_list(client, session)
 
 
@@ -928,7 +929,7 @@ async def _extract_and_send(
         await log_uploads(logged)
 
     if session.cancelled:
-        # _cancel already showed "Cancelled" to the user; just clean up.
+        await _set_status(client, session, views.cancelled())
         forget_pacing(session.user_id)
         sessions.end(session.user_id)
         return
