@@ -1,18 +1,30 @@
 """Keyboard definitions, kept independent of transport.
 
-The same keyboard has to reach Telegram two ways: as Pyrogram objects over
-MTProto, and as Bot API JSON when a rich message carries it. Rows are therefore
-built as plain (label, callback_data) pairs and adapted at the edge.
+Rows keep the callback payloads separate from Telegram objects. A button may
+also carry a ``ButtonStyle``; the two renderers translate that value at the
+transport boundary.
 """
+from enum import Enum
 from typing import Optional
+
+try:
+    from cbgram.enums import ButtonStyle
+except ImportError:  # Keeps lightweight callback/keyboard tests independent.
+    class ButtonStyle(str, Enum):
+        DEFAULT = "default"
+        PRIMARY = "primary"
+        DANGER = "danger"
+        SUCCESS = "success"
 
 from cbgram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from utils.callback_data import make_callback
 from utils.helpers import base_name, format_size
 
-# A keyboard is a list of rows; a row is a list of (label, callback_data).
-Row = list[tuple[str, str]]
+# Two-item buttons remain valid for neutral callers. Styled buttons use a
+# third item, so old integrations that build their own keyboards do not break.
+Button = tuple[str, str] | tuple[str, str, ButtonStyle]
+Row = list[Button]
 Keyboard = list[Row]
 
 NOOP = "noop"
@@ -21,8 +33,16 @@ NOOP = "noop"
 def to_pyrogram(keyboard: Optional[Keyboard]) -> Optional[InlineKeyboardMarkup]:
     if not keyboard:
         return None
+
+    def make_button(button: Button) -> InlineKeyboardButton:
+        label, data, *style = button
+        kwargs = {"callback_data": data}
+        if style:
+            kwargs["style"] = style[0]
+        return InlineKeyboardButton(label, **kwargs)
+
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(label, callback_data=data) for label, data in row]
+        [make_button(button) for button in row]
         for row in keyboard
     ])
 
@@ -30,9 +50,19 @@ def to_pyrogram(keyboard: Optional[Keyboard]) -> Optional[InlineKeyboardMarkup]:
 def to_bot_api(keyboard: Optional[Keyboard]) -> Optional[dict]:
     if not keyboard:
         return None
+
+    def make_button(button: Button) -> dict:
+        label, data, *style = button
+        payload = {"text": label, "callback_data": data}
+        if style:
+            value = style[0].value
+            if value != "default":
+                payload["style"] = value
+        return payload
+
     return {
         "inline_keyboard": [
-            [{"text": label, "callback_data": data} for label, data in row]
+            [make_button(button) for button in row]
             for row in keyboard
         ]
     }
@@ -40,16 +70,16 @@ def to_bot_api(keyboard: Optional[Keyboard]) -> Optional[dict]:
 
 def action_menu() -> Keyboard:
     return [
-        [("Extract archive", make_callback("act", "extract"))],
-        [("Cancel", make_callback("act", "cancel"))],
+        [("Extract archive", make_callback("act", "extract"), ButtonStyle.PRIMARY)],
+        [("Cancel", make_callback("act", "cancel"), ButtonStyle.DANGER)],
     ]
 
 
 def password_menu() -> Keyboard:
     return [
-        [("Yes, it has a password", make_callback("pwd", "yes"))],
+        [("Yes, it has a password", make_callback("pwd", "yes"), ButtonStyle.PRIMARY)],
         [("No password", make_callback("pwd", "no"))],
-        [("Cancel", make_callback("act", "cancel"))],
+        [("Cancel", make_callback("act", "cancel"), ButtonStyle.DANGER)],
     ]
 
 
@@ -87,27 +117,27 @@ def file_list_keyboard(
 
     nav: Row = []
     if page > 0:
-        nav.append(("Previous", make_callback("page", str(page - 1))))
+        nav.append(("Previous", make_callback("page", str(page - 1)), ButtonStyle.PRIMARY))
     nav.append((f"{page + 1}/{total_pages}", NOOP))
     if page < total_pages - 1:
-        nav.append(("Next", make_callback("page", str(page + 1))))
+        nav.append(("Next", make_callback("page", str(page + 1)), ButtonStyle.PRIMARY))
     rows.append(nav)
 
     rows.append([
         ("Select all here", make_callback("sel", "all")),
-        ("Clear", make_callback("sel", "none")),
+        ("Clear", make_callback("sel", "none"), ButtonStyle.DANGER),
     ])
     rows.append([
-        ("Extract everything", make_callback("ext", "all")),
-        (f"Extract selected ({len(selected)})", make_callback("ext", "selected")),
+        ("Extract everything", make_callback("ext", "all"), ButtonStyle.PRIMARY),
+        (f"Extract selected ({len(selected)})", make_callback("ext", "selected"), ButtonStyle.SUCCESS),
     ])
-    rows.append([("Close archive", make_callback("act", "cancel"))])
+    rows.append([("Close archive", make_callback("act", "cancel"), ButtonStyle.DANGER)])
     return rows
 
 
 def batch_done_menu() -> Keyboard:
     """Shown after a batch, while the archive is still held on disk."""
     return [
-        [("Back to files", make_callback("list"))],
-        [("Done", make_callback("act", "done"))],
+        [("Back to files", make_callback("list"), ButtonStyle.PRIMARY)],
+        [("Done", make_callback("act", "done"), ButtonStyle.SUCCESS)],
     ]

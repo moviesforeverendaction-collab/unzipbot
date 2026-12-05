@@ -54,6 +54,7 @@ from utils.helpers import (
     user_extracted_dir,
 )
 from utils.keyboards import (
+    ButtonStyle,
     Keyboard,
     action_menu,
     batch_done_menu,
@@ -498,8 +499,8 @@ async def _show_volume_status(client: Client, session: Session) -> None:
     have = set(session.volumes)
     missing = missing_volumes(have)
     keyboard = [
-        [("Combine", make_callback("vol", "done"))],
-        [("Cancel", make_callback("act", "cancel"))],
+        [("Combine", make_callback("vol", "done"), ButtonStyle.PRIMARY)],
+        [("Cancel", make_callback("act", "cancel"), ButtonStyle.DANGER)],
     ]
     await _set_status(
         client,
