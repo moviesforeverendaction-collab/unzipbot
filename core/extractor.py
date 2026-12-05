@@ -263,6 +263,19 @@ def _is_tar(path: Path) -> bool:
         return False
 
 
+def _safe_tar_members(members: list[tarfile.TarInfo]) -> list[tarfile.TarInfo]:
+    """Reject tar entries that could write outside the extraction directory."""
+    safe: list[tarfile.TarInfo] = []
+    for member in members:
+        parts = member.name.replace("\\", "/").split("/")
+        if member.name.startswith(("/", "\\")) or ".." in parts:
+            raise ArchiveError(f"Unsafe path in archive: {member.name}")
+        if member.issym() or member.islnk() or member.isdev():
+            raise ArchiveError(f"Unsupported link or device in archive: {member.name}")
+        safe.append(member)
+    return safe
+
+
 def list_entries(path: Path, archive_type: str, password: Optional[str] = None) -> list[dict[str, Any]]:
     """Enumerate archive contents. Raises ArchiveError on failure.
 
@@ -355,7 +368,8 @@ def extract(
 
         elif archive_type in TAR_TYPES or archive_type in SOLO_COMPRESSED_TYPES:
             with tarfile.open(path, "r:*") as tf:
-                selected = [tf.getmember(name) for name in members] if members else None
+                selected = [tf.getmember(name) for name in members] if members else tf.getmembers()
+                selected = _safe_tar_members(selected)
                 # filter="data" blocks absolute paths, "..", symlinks and device
                 # nodes. Without it a crafted tar can write outside out_dir.
                 if _TAR_HAS_FILTER:

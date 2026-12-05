@@ -13,6 +13,19 @@ def _get_int(key: str, default: int) -> int:
         return default
 
 
+def _get_positive_int(key: str, default: int) -> int:
+    value = _get_int(key, default)
+    return value if value > 0 else default
+
+
+def _get_float(key: str, default: float, minimum: float = 0.0) -> float:
+    try:
+        value = float(os.getenv(key, "") or default)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 API_ID = _get_int("API_ID", 0)
 API_HASH = os.getenv("API_HASH", "")
@@ -23,15 +36,15 @@ DB_NAME = os.getenv("DB_NAME", "unzip_bot")
 
 # Telegram's MTProto limit for bots is 2000 MiB, not 2 GiB. Anything above
 # 2097152000 bytes is rejected by the server, so files are split at that mark.
-MAX_FILE_SIZE = _get_int("MAX_FILE_SIZE", 2000 * 1024 * 1024)
-MAX_ARCHIVE_SIZE = _get_int("MAX_ARCHIVE_SIZE", 5 * 1024 * 1024 * 1024)
-MAX_TOTAL_EXTRACTED = _get_int("MAX_TOTAL_EXTRACTED", 10 * 1024 * 1024 * 1024)
+MAX_FILE_SIZE = _get_positive_int("MAX_FILE_SIZE", 2000 * 1024 * 1024)
+MAX_ARCHIVE_SIZE = _get_positive_int("MAX_ARCHIVE_SIZE", 5 * 1024 * 1024 * 1024)
+MAX_TOTAL_EXTRACTED = _get_positive_int("MAX_TOTAL_EXTRACTED", 10 * 1024 * 1024 * 1024)
 
 # How long a session and its temp files survive without being touched. A
 # finished batch no longer throws the archive away, so this is the only thing
 # that reclaims disk from a user who walked off — the session is held until
 # they tap Done, cancel, or send another archive.
-SESSION_TTL = _get_int("SESSION_TTL", 6 * 3600)
+SESSION_TTL = _get_positive_int("SESSION_TTL", 6 * 3600)
 
 # --- Transfer speed ------------------------------------------------------- #
 # Downloads and uploads run inside cbgram's Rust core (cbcrypto), which sizes
@@ -39,10 +52,10 @@ SESSION_TTL = _get_int("SESSION_TTL", 6 * 3600)
 # without Python involvement. There is therefore no per-chunk knob to tune any
 # more — this value only bounds how many transfers may run at once, which
 # cbgram uses as the size of its upload/download semaphores. Downloads are
-# capped further by CBGRAM_DL_PARALLEL (3 by default, matching the engine's
-# 12-connection budget at 4 connections per download), so 8 is plenty of
-# headroom without letting a queue of files fight over sockets.
-TRANSFER_CONCURRENCY = _get_int("TRANSFER_CONCURRENCY", 8)
+# The bot also serializes document downloads in Python. Keeping the engine at
+# one download makes that policy explicit instead of letting a second internal
+# transfer race the session state or consume the token's FloodWait budget.
+TRANSFER_CONCURRENCY = _get_positive_int("TRANSFER_CONCURRENCY", 8)
 
 # --- Download speed ------------------------------------------------------- #
 # Three deployment logs on the same bot narrowed the ceiling:
@@ -60,7 +73,11 @@ TRANSFER_CONCURRENCY = _get_int("TRANSFER_CONCURRENCY", 8)
 # DL_TARGET_MAX=19 within a few seconds, so steady-state speed is unchanged.
 os.environ.setdefault("CBGRAM_DL_TARGET_START", "18")    # _band start (overridden below)
 os.environ.setdefault("CBGRAM_DL_TARGET_MAX", "19")      # ceiling; 20 floods
-os.environ.setdefault("CBGRAM_DL_TARGET_FLOOR", "10")    # back-off headroom
+os.environ.setdefault("CBGRAM_DL_PARALLEL", "1")         # one bot-wide download
+# The floor and ceiling are expressed in MiB/s and scaled to req/s by the chunk
+# size. Small files use 256 KiB chunks (4× scale), so floor 10 becomes 40 req/s
+# — above the wall. 4 MiB/s × 4 = 16 req/s, still safe at every chunk size.
+os.environ.setdefault("CBGRAM_DL_TARGET_FLOOR", "4")
 os.environ.setdefault("CBGRAM_DL_GROWTH", "1.03")        # +3%/s ramp
 os.environ.setdefault("CBGRAM_DL_RATE_BOT", "13")        # initial rate -> burst=2
 os.environ.setdefault("CBGRAM_DL_BURST_BOT", "1")        # min the engine will accept
@@ -80,10 +97,10 @@ os.environ.setdefault("CBGRAM_UPLOAD_BURST_MIB", "0")
 
 # Handler concurrency. The library defaults to min(32, cpu_count + 4); this is
 # higher so a burst of callbacks does not queue behind one slow handler.
-WORKERS = _get_int("WORKERS", 64)
+WORKERS = _get_positive_int("WORKERS", 64)
 
 # FloodWaits shorter than this are absorbed by the library itself.
-SLEEP_THRESHOLD = _get_int("SLEEP_THRESHOLD", 30)
+SLEEP_THRESHOLD = _get_positive_int("SLEEP_THRESHOLD", 30)
 
 # --- Rate limiting -------------------------------------------------------- #
 # The engine paces bytes; what still needs pacing is the stream of *messages* a
@@ -93,25 +110,25 @@ SLEEP_THRESHOLD = _get_int("SLEEP_THRESHOLD", 30)
 # small and adapts (see core/uploader.py): a clean batch runs unpaced, and a
 # batch that does trip a FloodWait widens its own gap instead of tripping it
 # again on the next file.
-UPLOAD_INTERVAL = float(os.getenv("UPLOAD_INTERVAL", "0.1"))
+UPLOAD_INTERVAL = _get_float("UPLOAD_INTERVAL", 0.1)
 
 # Ceiling the adaptive gap backs off to after repeated FloodWaits.
-UPLOAD_INTERVAL_MAX = float(os.getenv("UPLOAD_INTERVAL_MAX", "2.0"))
+UPLOAD_INTERVAL_MAX = max(UPLOAD_INTERVAL, _get_float("UPLOAD_INTERVAL_MAX", 2.0))
 
-STATUS_EDIT_INTERVAL = float(os.getenv("STATUS_EDIT_INTERVAL", "4"))
+STATUS_EDIT_INTERVAL = _get_float("STATUS_EDIT_INTERVAL", 4.0)
 
 # Below this size a file uploads fast enough that per-byte progress is just
 # wasted edits; only the "n of m" counter is shown.
-PROGRESS_MIN_SIZE = _get_int("PROGRESS_MIN_SIZE", 25 * 1024 * 1024)
+PROGRESS_MIN_SIZE = max(0, _get_int("PROGRESS_MIN_SIZE", 25 * 1024 * 1024))
 
 # A FloodWait longer than this means waiting it out would outlive the dyno.
-MAX_FLOOD_WAIT = _get_int("MAX_FLOOD_WAIT", 600)
+MAX_FLOOD_WAIT = _get_positive_int("MAX_FLOOD_WAIT", 600)
 
 # Uploads go out in rounds of this many files. A selection larger than this is
 # no longer refused — it is split into rounds automatically and each round is
 # extracted and sent before the next begins, so one bad file or a FloodWait
 # never throws away the whole job.
-MAX_FILES_PER_BATCH = _get_int("MAX_FILES_PER_BATCH", 100)
+MAX_FILES_PER_BATCH = _get_positive_int("MAX_FILES_PER_BATCH", 100)
 
 # Rich messages need the HTTP Bot API (uploads still go over MTProto).
 # Set RICH_UI=0 to force the plain-text UI.

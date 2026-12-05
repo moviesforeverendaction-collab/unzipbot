@@ -40,16 +40,16 @@ def to_bot_api(keyboard: Optional[Keyboard]) -> Optional[dict]:
 
 def action_menu() -> Keyboard:
     return [
-        [("📦 Extract Archive", make_callback("act", "extract"))],
-        [("❌ Cancel", make_callback("act", "cancel"))],
+        [("Extract archive", make_callback("act", "extract"))],
+        [("Cancel", make_callback("act", "cancel"))],
     ]
 
 
 def password_menu() -> Keyboard:
     return [
-        [("🔑 Yes, it has a password", make_callback("pwd", "yes"))],
-        [("🚫 No password", make_callback("pwd", "no"))],
-        [("❌ Cancel", make_callback("act", "cancel"))],
+        [("Yes, it has a password", make_callback("pwd", "yes"))],
+        [("No password", make_callback("pwd", "no"))],
+        [("Cancel", make_callback("act", "cancel"))],
     ]
 
 
@@ -71,40 +71,43 @@ def file_list_keyboard(
 
     rows: Keyboard = []
     if has_parent:
-        rows.append([("⬆️ Up one level", make_callback("up"))])
+        rows.append([
+            ("Up one level", make_callback("up")),
+            ("Root", make_callback("root")),
+        ])
 
     for index, item in entries[start:start + page_size]:
         label = base_name(item["name"])
         if item["is_dir"]:
-            rows.append([(f"📁 {label}"[:64], make_callback("dir", str(index)))])
+            rows.append([(f"[Folder] {label}"[:64], make_callback("dir", str(index)))])
         else:
-            mark = "☑️" if index in selected else "⬜"
+            mark = "[x]" if index in selected else "[ ]"
             rows.append([(f"{mark} {label} ({format_size(item['size'])})"[:64],
                           make_callback("sel", str(index)))])
 
     nav: Row = []
     if page > 0:
-        nav.append(("⬅️ Prev", make_callback("page", str(page - 1))))
+        nav.append(("Previous", make_callback("page", str(page - 1))))
     nav.append((f"{page + 1}/{total_pages}", NOOP))
     if page < total_pages - 1:
-        nav.append(("Next ➡️", make_callback("page", str(page + 1))))
+        nav.append(("Next", make_callback("page", str(page + 1))))
     rows.append(nav)
 
     rows.append([
-        ("☑️ Select All here", make_callback("sel", "all")),
-        ("⬜ Clear", make_callback("sel", "none")),
+        ("Select all here", make_callback("sel", "all")),
+        ("Clear", make_callback("sel", "none")),
     ])
     rows.append([
-        ("📦 Extract Everything", make_callback("ext", "all")),
-        (f"✅ Extract Selected ({len(selected)})", make_callback("ext", "selected")),
+        ("Extract everything", make_callback("ext", "all")),
+        (f"Extract selected ({len(selected)})", make_callback("ext", "selected")),
     ])
-    rows.append([("❌ Close archive", make_callback("act", "cancel"))])
+    rows.append([("Close archive", make_callback("act", "cancel"))])
     return rows
 
 
 def batch_done_menu() -> Keyboard:
     """Shown after a batch, while the archive is still held on disk."""
     return [
-        [("📁 Back to files", make_callback("list"))],
-        [("✅ Done", make_callback("act", "done"))],
+        [("Back to files", make_callback("list"))],
+        [("Done", make_callback("act", "done"))],
     ]

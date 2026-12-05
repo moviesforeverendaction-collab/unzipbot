@@ -1,6 +1,7 @@
 """Split files that exceed Telegram's per-file upload limit."""
 import logging
 import math
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -45,6 +46,7 @@ def _split_video(path: Path, max_size: int) -> Optional[list[Path]]:
         return None
 
     out_dir = path.parent / f"{path.stem}_parts"
+    shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -75,6 +77,7 @@ def _split_video(path: Path, max_size: int) -> Optional[list[Path]]:
     oversized = [p for p in parts if p.stat().st_size > max_size]
     if not parts or oversized:
         # Keyframe spacing can make a segment unsplittable at this size.
+        shutil.rmtree(out_dir, ignore_errors=True)
         return None
     return parts
 
@@ -84,6 +87,7 @@ def _split_binary(path: Path, max_size: int) -> list[Path]:
     WinRAR produce, so the user can rejoin them with any standard tool (and this
     bot will recognise them if they are sent back)."""
     out_dir = path.parent / f"{path.stem}_parts"
+    shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     total = math.ceil(path.stat().st_size / max_size)

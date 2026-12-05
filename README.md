@@ -52,6 +52,11 @@ The bot is a **worker**: it long-polls Telegram and opens no port. There is no
 web endpoint and no health check to configure on any platform — every deploy
 below just runs `python main.py` and keeps it alive.
 
+The repository includes deployment definitions for both supported Docker worker
+platforms. Render reads `render.yaml`; Railway reads `railway.json`. Both use
+the same `Dockerfile`, so local, Render, and Railway deployments install the
+same archive tools and run the same worker command.
+
 All three hosted platforms build the same `Dockerfile`, which already carries
 `ffmpeg`, `unrar` and `p7zip`.
 
@@ -155,10 +160,10 @@ knobs that actually matter, all optional environment variables:
 | Variable | Default | Effect |
 |:---|:---:|:---|
 | `CBGRAM_RUST_CORE` | `1` | `0` forces the pure-Python transfer path (debugging). |
-| `CBGRAM_DL_PARALLEL` | `3` | Downloads running at once. Each uses 4 connections, so 3 stays inside the engine's 12-connection budget. |
-| `CBGRAM_DL_TARGET_START` | `16` | MiB/s a download begins at. Burst is `max(BURST_BOT, round(rate*0.15))`, so starting at 16 gives burst=2 — the minimum the engine allows. |
+| `CBGRAM_DL_PARALLEL` | `1` | One download at a time. The bot also serializes document downloads and shares FloodWait cooldowns with uploads. |
+| `CBGRAM_DL_TARGET_START` | `18` | MiB/s target used to ramp a single download. |
 | `CBGRAM_DL_TARGET_MAX` | `19` | Download ceiling. **20 floods; `pace_end 19` is the measurement.** |
-| `CBGRAM_DL_TARGET_FLOOR` | `10` | How far a FloodWait may push the rate down. |
+| `CBGRAM_DL_TARGET_FLOOR` | `4` | How far a FloodWait may push the rate down. |
 | `CBGRAM_DL_SUSTAIN_MIBS` | `16` | The "known-good" rate the pacer may jump back to after a flood. The engine's default of 24 is above the ceiling. |
 | `CBGRAM_UPLOAD_START_MIBS` | `10` | MiB/s an upload begins at (512 KiB parts, so ~20 requests/s). |
 | `CBGRAM_TARGET_MAX` | `12` | Upload ceiling. |

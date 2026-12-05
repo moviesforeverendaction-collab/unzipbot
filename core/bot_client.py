@@ -17,6 +17,7 @@ from config import (
     BANNER_URL,
     BOT_TOKEN,
     MAX_ARCHIVE_SIZE,
+    MAX_FLOOD_WAIT,
     MAX_FILES_PER_BATCH,
     MAX_TOTAL_EXTRACTED,
     PAGE_SIZE,
@@ -26,7 +27,7 @@ from config import (
     TRANSFER_CONCURRENCY,
     WORKERS,
 )
-from core import rich, session as sessions
+from core import rich, session as sessions, transfer_gate
 from core.db import log_uploads
 from core.extractor import (
     ArchiveError,
@@ -70,6 +71,16 @@ Screen = tuple[str, str]
 # Files probed in parallel before a round starts. Each check is a short ffprobe
 # process, so this is about hiding their latency, not using many cores.
 _PROBE_WORKERS = 8
+_document_locks: dict[int, asyncio.Lock] = {}
+_download_slots = asyncio.Semaphore(1)
+
+
+def _document_lock(user_id: int) -> asyncio.Lock:
+    lock = _document_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _document_locks[user_id] = lock
+    return lock
 
 
 def create_bot_client() -> Client:
@@ -226,34 +237,16 @@ async def _fail(client: Client, session: Session, title: str, detail: str = "") 
 async def _cancel(
     client: Client, session: Session, callback: Optional[CallbackQuery] = None
 ) -> None:
-    """Stop the session — or, mid-batch, ask the upload loop to stop.
-
-    Ending a busy session outright used to delete the extracted files out from
-    under the running batch, which then died on the next file with a
-    FileNotFoundError while the user had already been told it was cancelled.
-    """
-    if session.busy:
-        if session.state in ("EXTRACTING", "UPLOADING"):
-            session.cancelled = True
-            if callback:
-                await callback.answer("Stopping after the current file…")
-            else:
-                await _set_status(client, session, views.cancelling())
-        else:
-            # A download or a probe cannot be interrupted safely, and setting
-            # the flag here would cancel a batch the user has not started yet.
-            note = "Still working on the last step — try again in a moment."
-            if callback:
-                await callback.answer(note, show_alert=True)
-            else:
-                await client.send_message(session.user_id, note)
-        return
-
+    """Kill the session unconditionally. If a batch is running the flag tells
+    the loop to stop at the next file; either way the user sees "Cancelled" now
+    and doesn't have to wait or press again."""
+    session.cancelled = True
     if callback:
         await callback.answer("Cancelled")
     await _set_status(client, session, views.cancelled())
-    forget_pacing(session.user_id)
-    sessions.end(session.user_id)
+    if not session.busy:
+        forget_pacing(session.user_id)
+        sessions.end(session.user_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -269,7 +262,7 @@ async def on_command(client: Client, message: Message) -> None:
         if session:
             await _cancel(client, session)
         else:
-            await message.reply_text("Nothing to cancel — send me an archive.")
+            await message.reply_text("There is no active operation.")
     elif command == "help":
         await _reply(
             client,
@@ -282,13 +275,17 @@ async def on_command(client: Client, message: Message) -> None:
 
 async def on_document(client: Client, message: Message) -> None:
     user_id = message.from_user.id
+    async with _document_lock(user_id):
+        await _handle_document(client, message)
+
+
+async def _handle_document(client: Client, message: Message) -> None:
+    user_id = message.from_user.id
     document = message.document
 
     existing = sessions.get(user_id)
     if existing and existing.busy:
-        await message.reply_text(
-            "⏳ I'm still working on your last archive. Wait for it to finish, or send /cancel."
-        )
+        await message.reply_text("The previous operation is still running. Use /cancel to stop it.")
         return
 
     filename = sanitize_filename(document.file_name or "")
@@ -303,17 +300,17 @@ async def on_document(client: Client, message: Message) -> None:
     archive_type = detect_archive_type(filename)
     if not archive_type:
         await message.reply_text(
-            "🤔 That doesn't look like an archive I can open.\n"
-            "Supported: zip, rar, 7z, tar, gz, bz2, xz\n"
-            "Split sets too: <code>name.zip.001</code>, <code>name.part1.rar</code>",
+            "Unsupported archive format.\n"
+            "Supported: zip, rar, 7z, tar, gz, bz2, xz.\n"
+            "Split sets: <code>name.zip.001</code> or <code>name.part1.rar</code>.",
             parse_mode=enums.ParseMode.HTML,
         )
         return
 
     if document.file_size and document.file_size > MAX_ARCHIVE_SIZE:
         await message.reply_text(
-            f"❌ That archive is {format_size(document.file_size)}. "
-            f"My limit is {format_size(MAX_ARCHIVE_SIZE)}."
+            f"Archive is {format_size(document.file_size)}. "
+            f"The limit is {format_size(MAX_ARCHIVE_SIZE)}."
         )
         return
 
@@ -321,7 +318,7 @@ async def on_document(client: Client, message: Message) -> None:
     cleanup_user(user_id)
     forget_pacing(user_id)
     status_id = await _reply(
-        client, user_id, views.transfer("📥 Downloading", 0, document.file_size or 1, filename=filename)
+        client, user_id, views.transfer("Downloading", 0, document.file_size or 1, filename=filename)
     )
     archive_path = user_archive_dir(user_id) / filename
     session = sessions.start(user_id, archive_path, archive_type, status_id)
@@ -343,21 +340,61 @@ async def _download(
 ) -> Optional[Path]:
     """Download a document into `target`. None means it failed and was reported."""
     session.busy = True
+    result = None
+    failure: Optional[str] = None
     try:
-        result = await client.download_media(
-            message,
-            file_name=str(target),
-            progress=_transfer_reporter(client, session, "📥 Downloading", label_name),
-        )
-    except Exception as exc:  # noqa: BLE001 - network errors are expected here
-        logger.warning("Download failed for %s: %s", session.user_id, exc)
-        await _fail(client, session, "Download failed", str(exc))
-        return None
+        target.unlink(missing_ok=True)
+        async with _download_slots:
+            for attempt in range(4):
+                if session.cancelled:
+                    return None
+                try:
+                    await transfer_gate.wait()
+                    result = await client.download_media(
+                        message,
+                        file_name=str(target),
+                        progress=_transfer_reporter(
+                            client, session, "Downloading", label_name
+                        ),
+                    )
+                    if result:
+                        break
+                    failure = "Telegram returned no file."
+                    target.unlink(missing_ok=True)
+                except FloodWait as exc:
+                    wait = int(getattr(exc, "value", 0) or 0)
+                    if wait > MAX_FLOOD_WAIT:
+                        failure = f"Telegram asked for a {wait}s pause — too long to wait out"
+                        break
+                    wait = max(wait, 1)
+                    await transfer_gate.block(wait)
+                    logger.info(
+                        "Download FloodWait %ss for %s (attempt %d)",
+                        wait, session.user_id, attempt + 1,
+                    )
+                    target.unlink(missing_ok=True)
+                    await asyncio.sleep(wait + 1)
+                except Exception as exc:  # noqa: BLE001 - bounded retry for transport errors
+                    failure = f"{type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "Download failed for %s (attempt %d): %s",
+                        session.user_id, attempt + 1, exc,
+                    )
+                    target.unlink(missing_ok=True)
+                    if attempt < 3:
+                        await asyncio.sleep(min(2 ** attempt, 8))
+            else:
+                failure = failure or "Download failed after retries."
     finally:
         session.busy = False
 
+    if session.cancelled:
+        forget_pacing(session.user_id)
+        sessions.end(session.user_id)
+        return None
+
     if not result:
-        await _fail(client, session, "Download failed", "Telegram returned no file.")
+        await _fail(client, session, "Download failed", failure or "Telegram returned no file.")
         return None
     # download_media may adjust the path (deduplicating names, for instance).
     return Path(result)
@@ -389,7 +426,7 @@ async def _on_volume(
     user_id = message.from_user.id
     archive_type = detect_archive_type(volume.base)
     if not archive_type:
-        await message.reply_text("🤔 I don't recognise the archive type in that split set.")
+        await message.reply_text("I cannot identify the archive type in that split set.")
         return
 
     # Reuse the session while it is collecting the same set; otherwise start over.
@@ -429,7 +466,7 @@ async def _on_volume(
         forget_pacing(user_id)
         status_id = await _reply(
             client, user_id,
-            views.transfer("📥 Downloading part", 0, message.document.file_size or 1, filename=filename),
+            views.transfer("Downloading part", 0, message.document.file_size or 1, filename=filename),
         )
         session = sessions.start(
             user_id, user_archive_dir(user_id) / volume.base, archive_type, status_id
@@ -461,8 +498,8 @@ async def _show_volume_status(client: Client, session: Session) -> None:
     have = set(session.volumes)
     missing = missing_volumes(have)
     keyboard = [
-        [("🧩 Combine & Extract", make_callback("vol", "done"))],
-        [("❌ Cancel", make_callback("act", "cancel"))],
+        [("Combine", make_callback("vol", "done"))],
+        [("Cancel", make_callback("act", "cancel"))],
     ]
     await _set_status(
         client,
@@ -483,7 +520,7 @@ async def _on_volumes_done(
     if missing:
         await callback.answer(
             "Missing part(s): " + ", ".join(f"{n:03d}" for n in missing[:10]) +
-            "\nSend them first — an incomplete set can't be opened.",
+            "\nSend the missing parts before combining.",
             show_alert=True,
         )
         return
@@ -494,8 +531,8 @@ async def _on_volumes_done(
     try:
         if session.volume_kind == "concat":
             await _set_status(client, session, (
-                f"<h4>🧩 Joining {len(session.volumes)} parts…</h4>",
-                f"🧩 Joining {len(session.volumes)} parts…",
+                f"<h4>Combining {len(session.volumes)} parts</h4>",
+                f"Combining {len(session.volumes)} parts",
             ))
             session.archive_path = await asyncio.to_thread(
                 assemble, dict(session.volumes), session.archive_path
@@ -508,10 +545,16 @@ async def _on_volumes_done(
             session.archive_path = session.volumes[min(session.volumes)]
         session.volumes.clear()
     except OSError as exc:
-        await _fail(client, session, "Could not join the parts", str(exc))
+        if not session.cancelled:
+            await _fail(client, session, "Could not join the parts", str(exc))
         return
     finally:
         session.busy = False
+
+    if session.cancelled:
+        forget_pacing(session.user_id)
+        sessions.end(session.user_id)
+        return
 
     await _offer_actions(client, session, session.archive_path.name, joined)
 
@@ -522,7 +565,7 @@ async def on_text(client: Client, message: Message) -> None:
     session = sessions.get(user_id)
 
     if not session or session.state != "WAIT_PASSWORD_REPLY":
-        await message.reply_text("👋 Send me an archive file to extract. /help for details.")
+        await message.reply_text("Send an archive file. Use /help for details.")
         return
 
     session.password = message.text
@@ -557,10 +600,34 @@ async def on_callback(client: Client, callback: CallbackQuery) -> None:
             await callback.answer("Still working on it…", show_alert=True)
         return
 
-    # Keep the status message in sync with the keyboard the user just tapped, so
-    # a stale message from an earlier archive can't be edited by mistake.
-    if callback.message:
-        session.status_message_id = callback.message.id
+    # A callback can arrive from an older copy of the menu. Do not move the
+    # session's active message back to that old menu; doing so makes the next
+    # navigation update appear to stop working.
+    if callback.message and callback.message.id != session.status_message_id:
+        await callback.answer("This menu is out of date. Use the latest one.", show_alert=True)
+        return
+
+    allowed_states = {
+        "pwd": {"WAIT_PASSWORD_ASK"},
+        "page": {"LISTING"},
+        "sel": {"LISTING"},
+        "ext": {"LISTING"},
+        "vol": {"COLLECTING"},
+        "dir": {"LISTING"},
+        "up": {"LISTING"},
+        "root": {"LISTING"},
+        "list": {"LISTING"},
+    }
+    if action == "act" and value == "cancel":
+        expected = None
+    elif action == "act":
+        expected = {"extract": {"WAIT_ACTION"}, "done": {"LISTING"}}.get(value)
+    else:
+        expected = allowed_states.get(action)
+    if not (action == "act" and value == "cancel"):
+        if expected is None or session.state not in expected:
+            await callback.answer("That button is no longer active.", show_alert=True)
+            return
 
     handlers = {
         "act": _on_action,
@@ -571,11 +638,12 @@ async def on_callback(client: Client, callback: CallbackQuery) -> None:
         "vol": _on_volumes_done,
         "dir": _on_dir,
         "up": _on_up,
+        "root": _on_root,
         "list": _on_list,
     }
     handler = handlers.get(action)
     if handler is None:
-        await callback.answer("I don't know that button.", show_alert=True)
+        await callback.answer("Invalid action.", show_alert=True)
         return
     await handler(client, callback, session, value)
 
@@ -595,16 +663,33 @@ async def _on_action(client: Client, callback: CallbackQuery, session: Session, 
         return
 
     if value != "extract":
-        await callback.answer("I don't know that button.", show_alert=True)
+        await callback.answer("Invalid action.", show_alert=True)
         return
 
-    await callback.answer()
-    if not await asyncio.to_thread(needs_password, session.archive_path, session.archive_type):
+    session.busy = True
+    try:
+        await callback.answer()
+        password_required = await asyncio.to_thread(
+            needs_password, session.archive_path, session.archive_type
+        )
+    except Exception as exc:  # noqa: BLE001 - report an archive probe failure
+        session.busy = False
+        await _fail(client, session, "Could not inspect the archive", str(exc))
+        return
+
+    if session.cancelled:
+        session.busy = False
+        forget_pacing(session.user_id)
+        sessions.end(session.user_id)
+        return
+
+    if not password_required:
         # Nothing to ask about — skip straight to reading the archive.
         session.password = None
         await _open_archive(client, session)
         return
 
+    session.busy = False
     session.state = "WAIT_PASSWORD_ASK"
     await _set_status(client, session, views.password_ask(), keyboard=password_menu())
 
@@ -623,13 +708,16 @@ async def _on_password_choice(
         await callback.answer()
         await _open_archive(client, session)
     else:
-        await callback.answer("I don't know that button.", show_alert=True)
+        await callback.answer("Invalid action.", show_alert=True)
 
 
 async def _on_page(client: Client, callback: CallbackQuery, session: Session, value: str) -> None:
     try:
         session.page = int(value)
-    except ValueError:
+    except (TypeError, ValueError):
+        await callback.answer("Bad page number", show_alert=True)
+        return
+    if session.page < 0:
         await callback.answer("Bad page number", show_alert=True)
         return
     await callback.answer()
@@ -654,7 +742,7 @@ async def _on_select(client: Client, callback: CallbackQuery, session: Session, 
         except ValueError:
             await callback.answer("Bad selection", show_alert=True)
             return
-        if not 0 <= index < len(session.items):
+        if not 0 <= index < len(session.items) or session.items[index]["is_dir"]:
             await callback.answer("That file is no longer in the list.", show_alert=True)
             return
         if index in session.selected:
@@ -672,13 +760,17 @@ async def _on_select(client: Client, callback: CallbackQuery, session: Session, 
 async def _on_dir(client: Client, callback: CallbackQuery, session: Session, value: str) -> None:
     try:
         index = int(value)
-    except ValueError:
+    except (TypeError, ValueError):
         await callback.answer("Bad folder", show_alert=True)
         return
     if not 0 <= index < len(session.items) or not session.items[index]["is_dir"]:
         await callback.answer("That folder is no longer in the list.", show_alert=True)
         return
-    session.cwd = session.items[index]["name"]
+    folder = session.items[index]["name"]
+    if parent_dir(folder) != session.cwd:
+        await callback.answer("That folder is not in the current view.", show_alert=True)
+        return
+    session.cwd = folder
     session.page = 0
     await callback.answer()
     await _show_file_list(client, session)
@@ -689,6 +781,13 @@ async def _on_up(client: Client, callback: CallbackQuery, session: Session, valu
         await callback.answer("Already at the top.", show_alert=True)
         return
     session.cwd = parent_dir(session.cwd)
+    session.page = 0
+    await callback.answer()
+    await _show_file_list(client, session)
+
+
+async def _on_root(client: Client, callback: CallbackQuery, session: Session, value: str) -> None:
+    session.cwd = ""
     session.page = 0
     await callback.answer()
     await _show_file_list(client, session)
@@ -756,6 +855,11 @@ async def _open_archive(client: Client, session: Session) -> None:
     finally:
         session.busy = False
 
+    if session.cancelled:
+        forget_pacing(session.user_id)
+        sessions.end(session.user_id)
+        return
+
     await _show_file_list(client, session)
 
 
@@ -797,13 +901,13 @@ async def _on_extract(client: Client, callback: CallbackQuery, session: Session,
         members = [f["raw"] for f in session.files]
         declared = sum(f["size"] for f in session.files)
     else:
-        await callback.answer("I don't know that button.", show_alert=True)
+        await callback.answer("Invalid action.", show_alert=True)
         return
 
     # A stale keyboard from an earlier archive can still be tapped after the
     # session moved on; without this the run "completes" with 0 of 0 files.
     if not members:
-        await callback.answer("There's nothing here to extract.", show_alert=True)
+        await callback.answer("No files to extract.", show_alert=True)
         return
 
     # The listing tells us the uncompressed size up front, so an over-limit
@@ -824,16 +928,19 @@ async def _on_extract(client: Client, callback: CallbackQuery, session: Session,
         members[i:i + MAX_FILES_PER_BATCH]
         for i in range(0, len(members), MAX_FILES_PER_BATCH)
     ]
-    if len(chunks) > 1:
-        await callback.answer(
-            f"{len(members)} files — sending them in {len(chunks)} rounds of "
-            f"up to {MAX_FILES_PER_BATCH}.",
-            show_alert=True,
-        )
-    else:
-        await callback.answer()
-
     session.busy = True
+    try:
+        if len(chunks) > 1:
+            await callback.answer(
+                f"Sending {len(members)} files in {len(chunks)} rounds.",
+                show_alert=True,
+            )
+        else:
+            await callback.answer()
+    except Exception:
+        session.busy = False
+        raise
+
     try:
         await _extract_and_send(client, session, chunks)
     finally:
@@ -904,7 +1011,7 @@ async def _extract_and_send(
             reporter = None
             if size >= PROGRESS_MIN_SIZE:
                 reporter = _transfer_reporter(
-                    client, session, f"📤 Sending {done}/{total_files}", path.name
+                    client, session, f"Sending {done}/{total_files}", path.name
                 )
 
             error = await send_file(
@@ -929,7 +1036,7 @@ async def _extract_and_send(
         await log_uploads(logged)
 
     if session.cancelled:
-        await _set_status(client, session, views.cancelled())
+        # _cancel already showed "Cancelled" to the user; just clean up.
         forget_pacing(session.user_id)
         sessions.end(session.user_id)
         return

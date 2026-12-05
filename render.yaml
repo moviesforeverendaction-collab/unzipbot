@@ -8,6 +8,7 @@ services:
     name: unzipbot
     runtime: docker
     dockerfilePath: ./Dockerfile
+    dockerContext: .
     plan: starter
     autoDeploy: true
     envVars:
