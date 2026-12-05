@@ -1,4 +1,4 @@
-"""Bot API 10.1+ rich messages, with an automatic fallback to plain formatting.
+"""Bot API 10.1+ rich messages.
 
 Uploads stay on MTProto (cbgram) because rich-message media only accepts
 http(s) URLs, not uploaded files. Only the UI text travels this path, over the
@@ -9,11 +9,12 @@ so a message sent here can be edited here later.
 Two things about this API are undocumented in the public reference: whether
 `reply_markup` may accompany `rich_message`, and the exact error shape when it
 may not. Rather than guess, a failure that implicates the API *shape* disables
-rich mode for the process and the caller falls back to plain HTML.
+rich mode for the process. The caller never sends a second message after a
+rich request, because a transport error can happen after Telegram accepts it.
 
 What must not disable it is a failure about one particular message — a status
 message the user deleted, a chat that is gone, an entity the parser choked on.
-Those fall back for that call alone. Getting this wrong used to mean a single
+Those fail for that call alone. Getting this wrong used to mean a single
 deleted message downgraded the UI for every user until the process restarted.
 """
 import html
@@ -95,7 +96,7 @@ def _trim(rich_html: str) -> str:
 
 
 async def send(chat_id: int, rich_html: str, reply_markup: Optional[dict] = None) -> Optional[int]:
-    """Send a rich message. Returns its message_id, or None to use the fallback."""
+    """Send one rich message and return its message_id, if Telegram returns it."""
     global _supported
     if _supported is False:
         return None
@@ -120,7 +121,7 @@ async def edit(
     rich_html: str,
     reply_markup: Optional[dict] = None,
 ) -> bool:
-    """Edit a message's rich content. False means the caller should fall back."""
+    """Edit a message's rich content. False means this update was not applied."""
     global _supported
     if _supported is False:
         return False

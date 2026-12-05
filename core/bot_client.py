@@ -3,18 +3,18 @@ import logging
 import os
 import shutil
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Optional
 
 from cbgram import Client, enums, filters
-from cbgram.errors import FloodWait, MessageNotModified
+from cbgram.errors import FloodWait
 from cbgram.types import CallbackQuery, Message
 
 from config import (
     API_HASH,
     API_ID,
-    BANNER_URL,
     BOT_TOKEN,
     MAX_ARCHIVE_SIZE,
     MAX_FLOOD_WAIT,
@@ -61,18 +61,20 @@ from utils.keyboards import (
     file_list_keyboard,
     password_menu,
     to_bot_api,
-    to_pyrogram,
 )
 
 logger = logging.getLogger(__name__)
 
-# A screen is (rich_html, plain_html) — see utils.views.
+# A screen is (rich_html, plain_html) — the plain variant remains available for
+# future non-rich clients, while this bot sends and edits rich HTML only.
 Screen = tuple[str, str]
 
 # Files probed in parallel before a round starts. Each check is a short ffprobe
 # process, so this is about hiding their latency, not using many cores.
 _PROBE_WORKERS = 8
 _document_locks: dict[int, asyncio.Lock] = {}
+_command_locks: dict[int, asyncio.Lock] = {}
+_handled_commands: deque[tuple[int, int]] = deque(maxlen=4096)
 _download_slots = asyncio.Semaphore(1)
 
 
@@ -81,6 +83,14 @@ def _document_lock(user_id: int) -> asyncio.Lock:
     if lock is None:
         lock = asyncio.Lock()
         _document_locks[user_id] = lock
+    return lock
+
+
+def _command_lock(user_id: int) -> asyncio.Lock:
+    lock = _command_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _command_locks[user_id] = lock
     return lock
 
 
@@ -116,38 +126,14 @@ async def _reply(
     chat_id: int,
     screen: Screen,
     keyboard: Optional[Keyboard] = None,
-    photo: Optional[str] = None,
 ) -> Optional[int]:
-    """Send a new message, preferring a rich one. Returns its message_id.
+    """Send one rich message and return its message id.
 
-    A rich message embeds `photo` via <img>, so it is only sent separately on the
-    plain-text path.
+    Rich HTML is the only UI transport. In particular, do not send a second
+    photo or plain message when the rich request has already been accepted.
     """
-    rich_html, plain_html = screen
-    message_id = await rich.send(chat_id, rich_html, to_bot_api(keyboard))
-    if message_id is not None:
-        return message_id
-
-    if photo:
-        try:
-            message = await client.send_photo(
-                chat_id,
-                photo=photo,
-                caption=plain_html,
-                parse_mode=enums.ParseMode.HTML,
-                reply_markup=to_pyrogram(keyboard),
-            )
-            return message.id
-        except Exception as exc:  # noqa: BLE001 - fall back to text if the URL fails
-            logger.warning("Banner failed, sending text instead: %s", exc)
-
-    message = await client.send_message(
-        chat_id,
-        plain_html,
-        parse_mode=enums.ParseMode.HTML,
-        reply_markup=to_pyrogram(keyboard),
-    )
-    return message.id
+    rich_html, _ = screen
+    return await rich.send(chat_id, rich_html, to_bot_api(keyboard))
 
 
 async def _set_status(
@@ -173,26 +159,10 @@ async def _set_status(
         return
     session.last_status_edit = now
 
-    rich_html, plain_html = screen
+    rich_html, _ = screen
     markup = to_bot_api(keyboard)
-    if await rich.edit(session.user_id, session.status_message_id, rich_html, markup):
-        return
-
-    try:
-        await client.edit_message_text(
-            chat_id=session.user_id,
-            message_id=session.status_message_id,
-            text=plain_html,
-            parse_mode=enums.ParseMode.HTML,
-            reply_markup=to_pyrogram(keyboard),
-        )
-    except MessageNotModified:
-        pass
-    except FloodWait as exc:
-        # Never wait out a flood just to refresh a status line; skip this frame.
-        logger.info("Skipping status edit, FloodWait %ss", getattr(exc, "value", "?"))
-    except Exception as exc:  # noqa: BLE001 - a dead status message must not kill the job
-        logger.warning("Could not update status for %s: %s", session.user_id, exc)
+    if not await rich.edit(session.user_id, session.status_message_id, rich_html, markup):
+        logger.warning("Could not update rich status for %s", session.user_id)
 
 
 def _transfer_reporter(
@@ -258,20 +228,33 @@ async def on_command(client: Client, message: Message) -> None:
     user_id = message.from_user.id
     command = (message.command[0] if message.command else "").lower()
 
-    if command == "cancel":
-        session = sessions.get(user_id)
-        if session:
-            await _cancel(client, session)
+    message_id = getattr(message, "id", None)
+    command_key = (user_id, message_id)
+    async with _command_lock(user_id):
+        # Telegram retries updates occasionally, and a duplicated handler
+        # registration has the same visible effect. One message must produce
+        # one response; a new /start message still works normally.
+        if message_id is not None and command_key in _handled_commands:
+            logger.info("Ignoring duplicate /%s update %s for %s", command, message_id, user_id)
+            return
+
+        if command == "cancel":
+            session = sessions.get(user_id)
+            if session:
+                await _cancel(client, session)
+            else:
+                await message.reply_text("There is no active operation.")
+        elif command == "help":
+            await _reply(
+                client,
+                user_id,
+                views.help_screen(MAX_ARCHIVE_SIZE, MAX_TOTAL_EXTRACTED, MAX_FILES_PER_BATCH),
+            )
         else:
-            await message.reply_text("There is no active operation.")
-    elif command == "help":
-        await _reply(
-            client,
-            user_id,
-            views.help_screen(MAX_ARCHIVE_SIZE, MAX_TOTAL_EXTRACTED, MAX_FILES_PER_BATCH),
-        )
-    else:
-        await _reply(client, user_id, views.welcome(), photo=BANNER_URL)
+            await _reply(client, user_id, views.welcome())
+
+        if message_id is not None:
+            _handled_commands.append(command_key)
 
 
 async def on_document(client: Client, message: Message) -> None:
